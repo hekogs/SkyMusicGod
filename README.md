@@ -10,24 +10,27 @@
 
 <p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
 
-Sky Music God is an unofficial music-sheet player for **Sky: Children of the Light** on Windows. It lets you listen to compositions locally with guitar or harp sounds, manage your music library, and optionally send keyboard inputs to the Sky game window. The main player and mini-player share **a single playback state**.
+Sky Music God is an unofficial music-sheet player for **Sky: Children of the Light** on Windows. It lets you listen to compositions locally with guitar or harp sounds, manage your music library, and optionally send keyboard inputs to the Sky game window. The main player and mini-player share **a single playback and library state**.
 
 <p align="center">
   <img src="docs/images/Main_EN_Light.png" alt="Main player window" width="700">
 </p>
 
 <p align="center">
-  <img src="docs/images/Mini_EN_Light.png" alt="Мини плеер" width="400">
+  <img src="docs/images/Mini_EN_Light.png" alt="Mini-player window" width="400">
 </p>
 
 
 ## Features
 
 - **Audio preview:** two included 15-note sound banks, nylon guitar and folk harp.
-- **Library:** import, search, sorting, custom song titles, deletion confirmation, and navigation to the previous or next track.
-- **Controls:** Play/Pause, seeking, playback speed from 0.5× to 2.0×, and automatic playback of the next song.
-- **Mini-player:** compact always-on-top window with playback controls and a seek bar.
+- **Playback engine:** independent note scheduling, continuous playback position during speed changes, and synchronization between audio preview and musical timing.
+- **Library:** bulk import, search, sorting, custom song titles, deletion confirmation, and navigation to the previous or next track.
+- **Playlists:** create and delete named collections, add or remove songs, and switch between the full library, favorites, and playlists in either window.
+- **Controls:** Play/Pause, seeking, playback speed from 0.5× to 2.0×, automatic next track, shuffle, and repeat (off, all, one).
+- **Mini-player:** compact always-on-top window with a seek bar, transport controls, and an expandable library with playlist management.
 - **Interface:** light and dark themes and 10 languages (Russian, English, Japanese, Simplified and Traditional Chinese, Malay, Brazilian Portuguese, Indonesian, Korean, and Filipino).
+- **Updates:** check for new GitHub releases from the application settings.
 - **Optional Sky mode:** send keyboard notes to the active game window with a start delay from 0 to 10 seconds.
 
 ## Getting started
@@ -59,7 +62,27 @@ SkyMusicGod/
 3. Leave **Send key presses to Sky** disabled.
 4. Press Play in the main player or mini-player.
 
-Both windows control **the same** song. The audio scheduler works independently of the window redraw rate.
+Both windows control **the same** song. Game note scheduling and audio preview scheduling work independently of the window redraw rate.
+
+### Managing your library and playlists
+
+1. Click "+" in the main library and select one or more compatible files.
+2. Open the playlist menu (⋯) next to the collection selector, enter a playlist name, and click Create or press Enter.
+3. Switch to the full library and right-click a song to add it to or remove it from a playlist.
+4. Use the collection selector to switch between all songs, favorites, and custom playlists.
+
+When importing into an active playlist, newly imported songs are added to it automatically. Deleting a playlist or removing a song from a playlist does not delete music files from disk.
+
+### Playback modes
+
+- **Shuffle:** play songs from the selected collection in random order.
+- **Repeat all:** loop the selected collection.
+- **Repeat one:** loop the current song.
+- **Repeat off:** disable looping; automatic next-track playback is configured separately.
+
+### Mini-player
+
+Enable **Overlay player** in the main window. The compact always-on-top player controls the same playback state. Click the library button to expand the song and playlist list, or click the music icon to collapse the player into a compact button.
 
 ### Sending notes to Sky
 
@@ -91,6 +114,7 @@ To build **Sky Music God** from source:
 3. **Build the application:**
 
    ```powershell
+   cargo test --locked
    cargo build --release --locked
    ```
 
@@ -118,6 +142,10 @@ src/
   main.rs            Application state and windows
   main_view.rs       Main player and library
   mini_view.rs       Mini-player interface
+  mini_library.rs    Expandable mini-player library
+  playback_engine.rs Independent playback scheduler
+  queue.rs           Playlists, shuffle and repeat logic
+  update_check.rs    GitHub release checker
   player.rs          Playback clock and state
   audio_preview.rs   Audio loading and scheduling
   song.rs            Music-sheet parsing
@@ -140,13 +168,13 @@ Cargo.lock           Locked dependencies
 
 **No sound?** Check that `instruments/Guitar/` and `instruments/Harp/` exist next to the EXE, with 15 numbered files in each. Check the Windows audio output device and disable sending key presses to Sky.
 
-**Song missing from the library?** Import the file through the interface or place a compatible sheet in `songs/` and refresh the library.
+**Song missing from the library?** Import the file through the interface or place a compatible sheet in `songs/` and refresh the library. Make sure the All collection is selected and the search field is empty.
 
 **Notes aren't being sent to Sky?** Enable this mode manually and make sure the game is in the foreground. Playback intentionally pauses when focus is lost.
 
 ## Local data and privacy
 
-Songs and settings are stored locally. The app reads the `songs/` folder and saves settings in `settings.json` next to the EXE, with a backup for recovery after a crash. Local audio preview does not require an account or cloud service.
+Songs and settings are stored locally. The app reads the `songs/` folder and saves settings in `settings.json` next to the EXE, with a backup for recovery after a crash. Custom playlists, favorites, the selected collection, playback modes, and interface preferences are also stored in this file. Local audio preview does not require an account or cloud service.
 
 ## Licenses
 

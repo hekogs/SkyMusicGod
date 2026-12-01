@@ -177,6 +177,50 @@ fn control(ui: &mut Ui, center: egui::Pos2, size: f32, kind: Control, id: &str, 
     resp.clicked() && enabled
 }
 
+/// Compact mode buttons share the same iconography in both windows.
+pub(super) fn mode_button(ui: &mut Ui, rect: Rect, id: &str, shuffle: bool, active: bool, one: bool, hint: &str) -> egui::Response {
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_text(hint);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,hint));
+    if active || response.hovered() { ui.painter().rect_filled(rect, 8.0, crate::theme::shade(ui.ctx(), PALE_BLUE)); }
+    let c = rect.center();
+    let stroke = Stroke::new(1.6, crate::theme::shade(ui.ctx(), if active { BLUE } else { MUTED }));
+    let line = |points: &[(f32,f32)]| { ui.painter().add(egui::Shape::line(points.iter().map(|(x,y)|c+vec2(*x,*y)).collect(), stroke)); };
+    if shuffle {
+        line(&[(-8.,-5.),(-4.,-5.),(4.,5.),(8.,5.)]); line(&[(5.,2.),(8.,5.),(5.,8.)]);
+        line(&[(-8.,5.),(-4.,5.),(-1.,1.)]); line(&[(2.,-2.),(4.,-5.),(8.,-5.)]); line(&[(5.,-8.),(8.,-5.),(5.,-2.)]);
+    } else {
+        line(&[(-7.,0.),(-7.,-5.),(7.,-5.)]); line(&[(4.,-8.),(7.,-5.),(4.,-2.)]);
+        line(&[(7.,0.),(7.,5.),(-7.,5.)]); line(&[(-4.,2.),(-7.,5.),(-4.,8.)]);
+        if one { text(ui,c,"1",9.0,stroke.color,Align2::CENTER_CENTER); }
+    }
+    response
+}
+
+pub(super) fn collection_picker(ui: &mut Ui, rect: Rect, id: &str, lang: crate::i18n::Language, active: Option<&str>, favorites: bool, playlists: &crate::queue::Playlists) -> Option<(Option<String>,bool)> {
+    let caption = active.unwrap_or_else(||lang.tr(if favorites {"favorites_only"} else {"favorites_all"}));
+    let response = ui.interact(rect,ui.scope_id().with(id),Sense::click()).on_hover_text(lang.tr("playlists"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,caption));
+    let tint = crate::theme::shade(ui.ctx(),if response.hovered() {PALE_BLUE} else {SOFT});
+    ui.painter().rect_filled(rect,8.0,tint);
+    let color = crate::theme::shade(ui.ctx(),TITLE);
+    let label = crate::ui_text::fit(ui,caption,rect.width()-44.0,12.0,color);
+    text(ui,pos2(rect.left()+12.0,rect.center().y),label,12.0,color,Align2::LEFT_CENTER);
+    let c = pos2(rect.right()-16.0,rect.center().y);
+    ui.painter().add(egui::Shape::line(vec![c+vec2(-4.0,-2.0),c+vec2(0.0,2.0),c+vec2(4.0,-2.0)],Stroke::new(1.4,color)));
+    let mut selected = None;
+    egui::Popup::from_toggle_button_response(&response).show(|ui| {
+        ui.set_min_width((rect.width()-16.0).max(120.0));
+        egui::ScrollArea::vertical().max_height(180.0).show(ui,|ui| {
+            if ui.selectable_label(active.is_none() && !favorites,lang.tr("favorites_all")).clicked() { selected=Some((None,false));ui.close(); }
+            if ui.selectable_label(active.is_none() && favorites,lang.tr("favorites_only")).clicked() { selected=Some((None,true));ui.close(); }
+            for name in playlists.keys() {
+                if ui.selectable_label(active==Some(name.as_str()),name).clicked() { selected=Some((Some(name.clone()),false));ui.close(); }
+            }
+        });
+    });
+    selected
+}
+
 pub(super) fn render(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -382,6 +426,10 @@ fn render_expanded_content(
     if control(ui, pos2(middle + spacing::TRACK_CONTROL_STEP, buttons_y), spacing::SMALL_BUTTON, Control::Next, "mini_next", info.has_song) {
         enqueue(ctx, actions, Action::Next);
     }
+    let shuffle_rect = Rect::from_center_size(pos2(middle - 96.0, buttons_y), vec2(32.0,32.0));
+    let repeat_rect = Rect::from_center_size(pos2(middle + 96.0, buttons_y), vec2(32.0,32.0));
+    if mode_button(ui,shuffle_rect,"mini_shuffle",true,info.shuffle,false,lang.tr("shuffle")).clicked() { enqueue(ctx,actions,Action::ToggleShuffle); }
+    if mode_button(ui,repeat_rect,"mini_repeat",false,info.repeat != crate::queue::Repeat::Off,info.repeat == crate::queue::Repeat::One,lang.tr(info.repeat.label())).clicked() { enqueue(ctx,actions,Action::CycleRepeat); }
     let interval = if matches!(info.status, Status::Playing | Status::Armed) {
         40
     } else {

@@ -32,13 +32,18 @@ pub struct Settings {
     
     pub song_titles: BTreeMap<String, String>,
     pub favorites: BTreeSet<String>,
+    pub playlists: crate::queue::Playlists,
+    pub active_playlist: Option<String>,
+    pub favorites_only: bool,
+    pub repeat: crate::queue::Repeat,
+    pub shuffle: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self { speed: 1.0, instrument: Instrument::Guitar, selected_file: None, mini_open: false,
                mini_position: None, descending: false, dark_theme: false, language: Language::Ru, delay_seconds: 4,
-               auto_next: false, song_titles: BTreeMap::new(), favorites: BTreeSet::new() }
+               auto_next: false, song_titles: BTreeMap::new(), favorites: BTreeSet::new(), playlists: BTreeMap::new(), active_playlist: None, favorites_only: false, repeat: crate::queue::Repeat::Off, shuffle: false }
     }
 }
 
@@ -83,6 +88,24 @@ impl Settings {
                     && !name.contains(['/', '\\']) && !name.chars().any(char::is_control))
                 .take(5000).map(ToOwned::to_owned).collect();
         }
+        if let Some(map) = v.get("playlists").and_then(Value::as_object) {
+            let mut budget = 20000usize;
+            for (name, items) in map.iter().take(100) {
+                let Some(name) = valid_title(name) else { continue };
+                let Some(items) = items.as_array() else { continue };
+                let mut seen = BTreeSet::new();
+                let tracks = items.iter().filter_map(Value::as_str)
+                    .filter(|k| crate::queue::safe_key(k) && seen.insert((*k).to_owned()))
+                    .take(budget.min(5000)).map(ToOwned::to_owned).collect::<Vec<_>>();
+                budget = budget.saturating_sub(tracks.len());
+                s.playlists.insert(name, tracks);
+            }
+        }
+        s.active_playlist = v.get("active_playlist").and_then(Value::as_str)
+            .filter(|name| s.playlists.contains_key(*name)).map(ToOwned::to_owned);
+        s.favorites_only = s.active_playlist.is_none() && v.get("favorites_only").and_then(Value::as_bool).unwrap_or(false);
+        s.repeat = crate::queue::Repeat::from_code(v.get("repeat").and_then(Value::as_str).unwrap_or("off"));
+        s.shuffle = v.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
         s.mini_position = v.get("mini_position").and_then(Value::as_array)
             .filter(|a| a.len() == 2)
             .and_then(|a| Some([
@@ -94,7 +117,7 @@ impl Settings {
     }
     pub fn to_value(&self) -> Value {
         json!({
-            "schema": 1,
+            "schema": 2,
             "speed": self.speed,
             "instrument": self.instrument.code(),
             "selected_file": self.selected_file,
@@ -107,6 +130,11 @@ impl Settings {
             "auto_next": self.auto_next,
             "song_titles": self.song_titles,
             "favorites": self.favorites,
+            "playlists": self.playlists,
+            "active_playlist": self.active_playlist,
+            "favorites_only": self.favorites_only,
+            "repeat": self.repeat.code(),
+            "shuffle": self.shuffle,
             "send_keys_to_sky": false
         })
     }
@@ -124,6 +152,7 @@ impl Settings {
         let temp = file.with_extension("json.tmp");
         let backup = file.with_extension("json.bak");
         let encoded = serde_json::to_vec_pretty(&self.to_value()).map_err(std::io::Error::other)?;
+        if encoded.len() as u64 > MAX_SETTINGS_BYTES { return Err(std::io::Error::other("Settings exceed size limit")); }
         let mut writer = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&temp)?;
         writer.write_all(&encoded)?;
         writer.sync_all()?;
@@ -166,6 +195,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playlists_round_trip_and_validate() {
+        let s = Settings::from_value(&json!({"playlists":{"Mix":["b.txt","a.txt","b.txt","../bad.txt"]},"active_playlist":"Mix","shuffle":true,"repeat":"one"}));
+        assert_eq!(s.playlists["Mix"], vec!["b.txt","a.txt"]);
+        assert_eq!(s.active_playlist.as_deref(),Some("Mix"));
+        assert!(s.shuffle);
+        assert_eq!(s.repeat,crate::queue::Repeat::One);
+        assert_eq!(Settings::from_value(&s.to_value()),s);
+    }
     #[test]
     fn favorites_round_trip_and_reject_unsafe_filenames() {
         let loaded = Settings::from_value(&json!({

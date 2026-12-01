@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod player;
+mod queue;
+mod playback_engine;
 mod song;
 mod windows_input;
 mod main_view;
@@ -18,7 +20,9 @@ mod update_check;
 
 use eframe::egui;
 
-use player::{Player, Status, KeyEvent};
+use player::Status;
+use queue::{Playlists, Repeat, Shuffle};
+use playback_engine::PlaybackEngine;
 use song::Song;
 use i18n::Language;
 use audio_preview::{AudioPreview, Instrument};
@@ -30,7 +34,7 @@ use std::{
 };
 
 #[derive(Clone)]
-enum Action { PlayPause, Previous, Next, CloseMini, Seek(f32), SelectSong(String), ToggleFavorite(String) }
+enum Action { PlayPause, Previous, Next, CloseMini, Seek(f32), SelectSong(String), ToggleFavorite(String), SelectCollection(Option<String>, bool), ToggleShuffle, CycleRepeat, TogglePlaylistTrack(String, String), CreatePlaylist(String), DeletePlaylist(String) }
 
 #[derive(Clone)]
 struct MiniSnapshot {
@@ -49,6 +53,11 @@ struct MiniSnapshot {
     library: Arc<Vec<mini_library::SongEntry>>,
     selected_file: Option<String>,
     favorites: Arc<std::collections::BTreeSet<String>>,
+    playlists: Arc<Playlists>,
+    active_playlist: Option<String>,
+    favorites_only: bool,
+    repeat: Repeat,
+    shuffle: bool,
 }
 
 impl Default for MiniSnapshot {
@@ -69,6 +78,7 @@ impl Default for MiniSnapshot {
             library: Arc::new(Vec::new()),
             selected_file: None,
             favorites: Arc::new(std::collections::BTreeSet::new()),
+            playlists: Arc::new(Playlists::new()), active_playlist: None, favorites_only: false, repeat: Repeat::Off, shuffle: false,
         }
     }
 }
@@ -87,7 +97,7 @@ struct MusicApp {
     search: String,
     selected: Option<usize>,
     song: Option<Song>,
-    player: Player,
+    player: PlaybackEngine,
     audio_preview: AudioPreview,
     instrument: Instrument,
     instrument_menu_open: bool,
@@ -106,6 +116,12 @@ struct MusicApp {
     library_scroll: f32,
     favorites_only: bool,
     favorites: Arc<std::collections::BTreeSet<String>>,
+    playlists: Arc<Playlists>,
+    active_playlist: Option<String>,
+    repeat: Repeat,
+    shuffle: bool,
+    shuffle_state: Shuffle,
+    playlist_edit: String,
     collections_dirty: bool,
     library_revision: u64,
     filtered_library: LibraryFilterCache,
@@ -132,8 +148,7 @@ impl MusicApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let preferences = settings::Settings::load();
         cc.egui_ctx.set_theme(if preferences.dark_theme { egui::Theme::Dark } else { egui::Theme::Light });
-        let mut player = Player::default();
-        player.speed = preferences.speed;
+        let player = PlaybackEngine::new(preferences.speed, cc.egui_ctx.clone());
         let mut app = Self {
             files: vec![],
             search: String::new(),
@@ -156,8 +171,10 @@ impl MusicApp {
             seek_revision: 0,
             descending: preferences.descending,
             library_scroll: 0.0,
-            favorites_only: false,
+            favorites_only: preferences.favorites_only,
             favorites: Arc::new(preferences.favorites.clone()),
+            playlists: Arc::new(preferences.playlists.clone()), active_playlist: preferences.active_playlist.clone(),
+            repeat: preferences.repeat, shuffle: preferences.shuffle, shuffle_state: Shuffle::default(), playlist_edit: String::new(),
             collections_dirty: false,
             library_revision: 0,
             filtered_library: LibraryFilterCache::default(),
@@ -255,6 +272,7 @@ impl MusicApp {
             a_name.cmp(&b_name).then_with(|| a.cmp(b))
         });
         if self.descending { self.files.reverse(); }
+        self.shuffle_state.reset();
         self.library_revision = self.library_revision.wrapping_add(1);
         self.mini_library = Arc::new(self.files.iter().filter_map(|path| {
             let key = path.file_name()?.to_string_lossy().to_string();
@@ -274,6 +292,7 @@ impl MusicApp {
             favorites.insert(key.to_owned());
         }
         self.collections_dirty = true;
+        self.shuffle_state.reset();
         self.library_revision = self.library_revision.wrapping_add(1);
         self.library_scroll = 0.0;
         self.save_preferences(true);
@@ -290,8 +309,11 @@ impl MusicApp {
     fn status_label(&self) -> String {
         let lang = self.language;
         if !self.live_input && self.audio_error.is_some() { return lang.tr("audio_unavailable").into(); }
+        if self.message.starts_with("Import failed:") || self.message.starts_with("File copy failed:") { return self.message.clone(); }
+        if self.message.starts_with(lang.tr("imported")) { return self.message.clone(); }
+        if self.message.starts_with("Input error: playback scheduler") { return self.message.clone(); }
         if self.song.is_none() { return lang.tr("choose_composition_status").into() }
-        match self.player.status {
+        match self.player.status() {
             Status::Armed => format!("{} — {} {}", lang.tr("waiting_sky"), self.player.countdown(), lang.tr("seconds")),
             Status::Playing => lang.tr(if self.live_input { "playing_sky" } else { "playing_preview" }).into(),
             Status::Paused => {
@@ -310,7 +332,7 @@ impl MusicApp {
 
     fn current_settings(&self) -> settings::Settings {
         settings::Settings {
-            speed: self.player.speed,
+            speed: self.player.speed(),
             instrument: self.instrument,
             selected_file: self.selected.and_then(|i| self.files.get(i))
                 .and_then(|p| p.file_name()).map(|v| v.to_string_lossy().to_string()),
@@ -323,6 +345,8 @@ impl MusicApp {
             auto_next: self.auto_next,
             song_titles: self.song_titles.clone(),
             favorites: (*self.favorites).clone(),
+            playlists: (*self.playlists).clone(), active_playlist: self.active_playlist.clone(),
+            favorites_only: self.favorites_only, repeat: self.repeat, shuffle: self.shuffle,
         }
     }
 
@@ -331,7 +355,7 @@ impl MusicApp {
             .and_then(|p| p.file_name()).map(|v| v.to_string_lossy());
         let position = *self.mini_position.lock().unwrap_or_else(|p| p.into_inner());
         let changed = self.collections_dirty
-            || self.player.speed != self.settings.speed
+            || self.player.speed() != self.settings.speed
             || self.instrument != self.settings.instrument
             || selected.as_deref() != self.settings.selected_file.as_deref()
             || self.mini_open != self.settings.mini_open
@@ -353,6 +377,55 @@ impl MusicApp {
         }
     }
 
+    fn collection_changed(&mut self) {
+        self.collections_dirty = true;
+        self.library_revision = self.library_revision.wrapping_add(1);
+        self.library_scroll = 0.0;
+        self.shuffle_state.reset();
+        self.save_preferences(true);
+    }
+
+    fn select_collection(&mut self, name: Option<String>, favorites: bool) {
+        if name.as_ref().is_some_and(|n| !self.playlists.contains_key(n)) { return; }
+        self.favorites_only = name.is_none() && favorites;
+        self.active_playlist = name;
+        self.collection_changed();
+    }
+
+    fn create_playlist(&mut self) {
+        let Some(name) = settings::valid_title(&self.playlist_edit) else { return };
+        if self.playlists.len() >= 100 || self.playlists.contains_key(&name) { return; }
+        Arc::make_mut(&mut self.playlists).insert(name.clone(), Vec::new());
+        self.playlist_edit.clear();
+        self.select_collection(Some(name), false);
+    }
+
+    fn delete_playlist(&mut self, name: &str) {
+        if Arc::make_mut(&mut self.playlists).remove(name).is_some() {
+            if self.active_playlist.as_deref() == Some(name) { self.active_playlist = None; }
+            self.collection_changed();
+        }
+    }
+
+    fn toggle_playlist_track(&mut self, name: &str, key: &str) {
+        if !self.files.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == key)) { return; }
+        let total: usize = self.playlists.values().map(Vec::len).sum();
+        if let Some(list) = Arc::make_mut(&mut self.playlists).get_mut(name) {
+            if let Some(i) = list.iter().position(|k| k == key) { list.remove(i); }
+            else if list.len() < 5000 && total < 20000 { list.push(key.to_owned()); }
+            else { return; }
+            self.collection_changed();
+        }
+    }
+
+    fn toggle_shuffle(&mut self) { self.shuffle = !self.shuffle; self.collection_changed(); }
+    fn cycle_repeat(&mut self) { self.repeat = self.repeat.cycle(); self.collection_changed(); }
+    fn queue_indices(&self) -> Vec<usize> {
+        let keys: Vec<_> = self.files.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+        queue::ordered_indices(&keys, self.active_playlist.as_ref().and_then(|name| self.playlists.get(name)),
+            self.favorites_only.then_some(self.favorites.as_ref()))
+    }
+
     fn matched_songs(&mut self) -> &[usize] {
         if !self.filtered_library.initialized
             || self.filtered_library.revision != self.library_revision
@@ -360,15 +433,10 @@ impl MusicApp {
             || self.filtered_library.favorites_only != self.favorites_only
         {
             let needle = self.search.to_lowercase();
-            self.filtered_library.matches = self.files.iter().enumerate()
-                .filter_map(|(i, path)| {
-                    if self.favorites_only && !path.file_name()
-                        .is_some_and(|key| self.favorites.contains(key.to_string_lossy().as_ref())) {
-                        return None;
-                    }
-                    let name = Self::title_for_path(path, &self.song_titles);
-                    (needle.is_empty() || name.to_lowercase().contains(&needle)).then_some(i)
-                }).collect();
+            self.filtered_library.matches = self.queue_indices().into_iter().filter(|&i| {
+                let name = Self::title_for_path(&self.files[i], &self.song_titles);
+                needle.is_empty() || name.to_lowercase().contains(&needle)
+            }).collect();
             self.filtered_library.search.clone_from(&self.search);
             self.filtered_library.favorites_only = self.favorites_only;
             self.filtered_library.revision = self.library_revision;
@@ -378,6 +446,7 @@ impl MusicApp {
     }
 
     fn refresh(&mut self) {
+        let chosen = self.selected.and_then(|i| self.files.get(i).cloned());
         let dir = Self::song_dir();
         let _ = fs::create_dir_all(&dir);
         self.files = fs::read_dir(dir)
@@ -390,6 +459,12 @@ impl MusicApp {
             }))
             .collect();
         self.sort_files();
+        self.selected = chosen.and_then(|p| self.files.iter().position(|file| file == &p));
+        if self.selected.is_none() && self.song.is_some() {
+            self.stop();
+            self.player.set_song(None);
+            self.song = None;
+        }
     }
 
     fn delete_song(&mut self, index: usize) {
@@ -400,12 +475,14 @@ impl MusicApp {
             Ok(()) => {
                 if let Some(key) = path.file_name().map(|v| v.to_string_lossy().to_string()) {
                     self.song_titles.remove(&key);
+                    for list in Arc::make_mut(&mut self.playlists).values_mut() { list.retain(|k| k != &key); }
                     if Arc::make_mut(&mut self.favorites).remove(&key) { self.collections_dirty = true; }
                     self.collections_dirty = true;
                 }
                 if self.selected == Some(index) {
                     self.stop();
                     self.song = None;
+                    self.player.set_song(None);
                     self.selected = None;
                 }
                 self.refresh();
@@ -418,62 +495,66 @@ impl MusicApp {
         self.save_preferences(true);
     }
 
-    fn load(&mut self, index: usize) {
+    fn load(&mut self, index: usize) -> bool {
         self.stop();
-        let Some(path) = self.files.get(index) else { return };
+        let Some(path) = self.files.get(index) else { return false };
         match song::read_song(path) {
             Ok(song) => {
                 self.message = format!("Loaded {} notes.", song.notes.len());
+                self.player.set_song(Some(&song));
                 self.song = Some(song);
                 self.selected = Some(index);
                 self.finished_recently = false;
+                true
             }
-            Err(e) => self.message = format!("Import failed: {e}"),
+            Err(e) => {
+                self.player.set_song(None);
+                self.song = None;
+                self.selected = Some(index);
+                self.message = format!("Import failed: {e}");
+                false
+            }
         }
     }
 
     fn import(&mut self) {
-        if let Some(source) = rfd::FileDialog::new()
+        if let Some(sources) = rfd::FileDialog::new()
             .add_filter(self.language.tr("file_filter"), &["txt", "json", "skysheet"])
-            .pick_file()
+            .pick_files()
         {
-            let Some(filename) = source.file_name() else { return };
-            let destination = Self::song_dir().join(filename);
-            if destination == source {
-                self.refresh();
-                return;
-            }
-            if destination.exists() {
-                self.message = "A song with this filename already exists. Rename it before importing.".into();
-                return;
-            }
-            match song::import_song(&source, &destination) {
-                Ok(()) => {
-                    self.refresh();
-                    if let Some(index) = self.files.iter().position(|p| p == &destination) {
-                        self.load(index);
-                    }
+            let mut imported = Vec::new();
+            let mut failed = 0;
+            for source in sources {
+                let Some(filename) = source.file_name() else { failed += 1; continue };
+                let destination = Self::song_dir().join(filename);
+                if destination == source { continue; }
+                match song::import_song(&source, &destination) {
+                    Ok(()) => imported.push(destination),
+                    Err(_) => failed += 1,
                 }
-                Err(e) => self.message = format!("File copy failed: {e}"),
             }
+            self.refresh();
+            if let Some(name) = self.active_playlist.clone() {
+                let keys = imported.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+                if queue::append_tracks(Arc::make_mut(&mut self.playlists), &name, keys) {
+                    self.collection_changed();
+                }
+            }
+            if let Some(index) = imported.first().and_then(|p| self.files.iter().position(|f| f == p)) { self.load(index); }
+            self.message = format!("{}: {} · {}: {}", self.language.tr("imported"), imported.len(), self.language.tr("skipped"), failed);
         }
     }
 
     fn stop(&mut self) {
         self.audio_preview.stop();
         self.finished_recently = false;
-        let events = self.player.stop();
-        self.deliver_release(&events);
+        self.player.stop();
     }
 
-    fn deliver_release(&self, events: &[KeyEvent]) {
-        if self.live_input && !events.is_empty() {
-            
-            
-            let releases: Vec<_> = events.iter().copied().filter(|event| !event.down).collect();
-            if !releases.is_empty() {
-                let _ = windows_input::dispatch(&releases);
-            }
+    fn set_speed(&mut self, speed: f32) {
+        self.player.set_speed(speed);
+        if !self.live_input && self.player.status() == Status::Playing {
+            self.audio_preview.update_anchor(self.player.anchor());
         }
     }
 
@@ -483,29 +564,28 @@ impl MusicApp {
             self.message = "Choose a song first.".into();
             return;
         }
-        match self.player.status {
+        match self.player.status() {
             Status::Playing | Status::Armed => {
-                let release = self.player.pause();
+                self.player.pause();
                 self.audio_preview.stop();
-                self.deliver_release(&release);
                 self.message = "Paused.".into();
             }
             Status::Paused => {
                 self.finished_recently = false;
-                self.player.resume(if self.live_input { Duration::from_secs(self.delay_seconds) } else { Duration::ZERO });
+                let Some(anchor) = self.player.resume(if self.live_input { Duration::from_secs(self.delay_seconds) } else { Duration::ZERO }) else { return };
                 if !self.live_input {
                     if let Some(song) = self.song.as_ref() {
-                        self.audio_preview.play(song, self.player.position_ms(song), self.player.speed);
+                        self.audio_preview.play_at(song, anchor);
                     }
                 }
                 self.message = "Resuming.".into();
             }
             Status::Stopped | Status::Finished => {
                 self.finished_recently = false;
-                self.player.start(if self.live_input { Duration::from_secs(self.delay_seconds) } else { Duration::ZERO });
+                let Some(anchor) = self.player.start(if self.live_input { Duration::from_secs(self.delay_seconds) } else { Duration::ZERO }) else { return };
                 if !self.live_input {
                     if let Some(song) = self.song.as_ref() {
-                        self.audio_preview.play(song, 0, self.player.speed);
+                        self.audio_preview.play_at(song, anchor);
                     }
                 }
                 self.message = if self.live_input {
@@ -519,40 +599,58 @@ impl MusicApp {
 
     fn seek_fraction(&mut self, fraction: f32) {
         let Some(song) = self.song.as_ref() else { return };
-        if self.player.status == Status::Armed {
-            let released = self.player.pause();
-            self.deliver_release(&released);
-        }
         let duration = song.duration_ms;
         let target = ((fraction.clamp(0.0, 1.0)) * duration as f32) as u64;
-        let was_stopped = self.player.status == Status::Stopped;
-        let releases = self.player.seek(song, target);
+        let anchor = self.player.seek(song, target);
         self.audio_preview.stop();
-        self.deliver_release(&releases);
-        if !self.live_input && self.player.status == Status::Playing {
-            self.audio_preview.play(song, self.player.position_ms(song), self.player.speed);
-        }
-        if was_stopped {
-            self.player.status = Status::Paused;
+        if !self.live_input && self.player.status() == Status::Playing {
+            self.audio_preview.play_at(song, anchor);
         }
         self.seek_revision = self.seek_revision.wrapping_add(1);
         self.message = format!("Position: {}.", format_time(target));
     }
 
+    #[cfg(test)]
     fn next_auto_index(selected: Option<usize>, count: usize) -> Option<usize> {
         selected.and_then(|index| (index + 1 < count).then_some(index + 1))
     }
 
-    fn advance(&mut self) {
-        if self.files.is_empty() { return; }
-        let index = self.selected.map(|i| (i + 1) % self.files.len()).unwrap_or(0);
-        self.load(index);
+    fn navigate(&mut self, backwards: bool, automatic: bool) -> bool {
+        let q = self.queue_indices();
+        let wrap = !automatic || self.repeat == Repeat::All;
+        if automatic && self.repeat == Repeat::One && self.song.is_some() {
+            self.play_pause();
+            return true;
+        }
+        if self.shuffle && !backwards {
+            for _ in 0..q.len() {
+                let Some(index) = self.shuffle_state.choose(&q, self.selected, wrap) else { break };
+                if self.load(index) { return true; }
+            }
+            return false;
+        }
+        if self.shuffle && backwards {
+            if let Some(index) = self.shuffle_state.previous() {
+                if q.contains(&index) && self.load(index) { return true; }
+            }
+        }
+        for index in queue::candidates(&q, self.selected, backwards, wrap) {
+            if self.load(index) { return true; }
+        }
+        false
     }
+
+    fn manual_navigate(&mut self, backwards: bool) {
+        let playing = matches!(self.player.status(), Status::Playing | Status::Armed);
+        if self.navigate(backwards, false) && playing { self.play_pause(); }
+    }
+
+    fn advance(&mut self) { self.manual_navigate(false); }
 
     fn process(&mut self) {
         
         
-        if self.live_input && self.player.status == Status::Paused
+        if self.live_input && self.player.status() == Status::Paused
             && (self.message.contains("lost focus") || self.message.contains("not the foreground"))
             && windows_input::sky_is_foreground()
         {
@@ -560,11 +658,11 @@ impl MusicApp {
         }
         
         
-        let _ = windows_input::flush_pending_releases();
+        if let Some(error) = self.player.take_error() { self.message = error; }
         if let Err(error) = self.audio_preview.poll() {
             self.audio_error = Some(error);
             self.audio_preview.stop();
-            if !self.live_input && self.player.status == Status::Playing {
+            if !self.live_input && self.player.status() == Status::Playing {
                 self.player.pause();
             }
         }
@@ -583,6 +681,12 @@ impl MusicApp {
                 },
                 Action::Seek(fraction) => self.seek_fraction(fraction),
                 Action::ToggleFavorite(key) => self.toggle_favorite(&key),
+                Action::SelectCollection(name, fav) => self.select_collection(name, fav),
+                Action::ToggleShuffle => self.toggle_shuffle(),
+                Action::CycleRepeat => self.cycle_repeat(),
+                Action::TogglePlaylistTrack(name, key) => self.toggle_playlist_track(&name, &key),
+                Action::CreatePlaylist(name) => { self.playlist_edit = name; self.create_playlist(); },
+                Action::DeletePlaylist(name) => self.delete_playlist(&name),
                 Action::SelectSong(key) => {
                     if let Some(index) = self.files.iter().position(|path| {
                         path.file_name().is_some_and(|name| name.to_string_lossy() == key)
@@ -593,51 +697,32 @@ impl MusicApp {
             }
         }
 
-        let Some(song) = self.song.as_ref() else {
-            self.audio_preview.stop();
+        if self.player.status() == Status::Finished {
+            let repeat_one = self.repeat == Repeat::One;
+            let started = (self.auto_next || self.repeat != Repeat::Off) && self.navigate(false, true);
+            if started && !repeat_one { self.play_pause(); }
+            if !started {
+                if self.song.is_none() { self.audio_preview.stop(); }
+                self.finished_recently = true;
+                self.player.stop();
+                if self.song.is_some() { self.message = "Song finished. Ready to replay.".into(); }
+            }
+        }
+    }
+
+    fn publish_snapshot(&mut self) {
+        if self.song.is_none() {
             let mut empty = MiniSnapshot::default();
             empty.dark_theme = self.dark_theme;
             empty.language = self.language;
             empty.song = self.language.tr("no_song").into();
-            empty.status_line = self.language.tr("choose_composition_status").into();
+            empty.status_line = self.status_label();
             empty.library = self.mini_library.clone();
             empty.favorites = Arc::clone(&self.favorites);
+            empty.playlists = self.playlists.clone(); empty.active_playlist = self.active_playlist.clone();
+            empty.favorites_only = self.favorites_only; empty.repeat = self.repeat; empty.shuffle = self.shuffle;
             *self.shared.lock().unwrap_or_else(|p| p.into_inner()) = empty;
             return;
-        };
-        if self.live_input && self.player.status == Status::Playing && !windows_input::sky_is_foreground() {
-            let released = self.player.pause();
-            self.deliver_release(&released);
-            self.message = "Paused: Sky game window lost focus.".into();
-        } else {
-            
-            let events = self.player.tick(song);
-            if self.live_input && self.player.status == Status::Playing {
-                if !windows_input::sky_is_foreground() {
-                    let released = self.player.pause();
-                    self.deliver_release(&released);
-                    self.message = "Paused: Sky is not the foreground window.".into();
-                } else if !events.is_empty() {
-                    if let Err(e) = windows_input::dispatch(&events) {
-                        let released = self.player.pause();
-                        self.deliver_release(&released);
-                        self.message = format!("Input error: {e}");
-                    }
-                }
-            } else if self.live_input && self.player.status == Status::Finished {
-                self.deliver_release(&events);
-            }
-        }
-        
-        if self.player.status == Status::Finished {
-            if let Some(index) = self.auto_next.then(|| Self::next_auto_index(self.selected, self.files.len())).flatten() {
-                self.load(index);
-                self.play_pause();
-            } else {
-                self.finished_recently = true;
-                self.player.stop();
-                self.message = "Song finished. Ready to replay.".into();
-            }
         }
         let Some(song) = self.song.as_ref() else { return };
         let duration = song.duration_ms;
@@ -646,7 +731,7 @@ impl MusicApp {
             song: song.name.clone(),
             title_override: self.selected.and_then(|index| self.song_key(index))
                 .and_then(|key| self.song_titles.get(&key).cloned()),
-            status: self.player.status,
+            status: self.player.status(),
             progress: if duration == 0 { 0.0 } else { pos as f32 / duration as f32 },
             time: format!("{} / {}", format_time(pos), format_time(duration)),
             countdown: self.player.countdown(),
@@ -659,6 +744,8 @@ impl MusicApp {
             library: self.mini_library.clone(),
             selected_file: self.selected.and_then(|i| self.song_key(i)),
             favorites: Arc::clone(&self.favorites),
+            playlists: self.playlists.clone(), active_playlist: self.active_playlist.clone(), favorites_only: self.favorites_only,
+            repeat: self.repeat, shuffle: self.shuffle,
         };
         *self.shared.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
     }
@@ -789,23 +876,19 @@ impl eframe::App for MusicApp {
         ctx.set_theme(if self.dark_theme { egui::Theme::Dark } else { egui::Theme::Light });
         let previous_mini = self.mini_open;
         self.render_main(ui);
-        if !self.live_input && self.player.status == Status::Playing {
-            if let Some(song) = self.song.as_ref() {
-                self.audio_preview.update_speed(self.player.position_ms(song), self.player.speed);
-            }
-        }
+        self.publish_snapshot();
         if previous_mini != self.mini_open { self.mini_needs_position = true; }
         self.mini_player(&ctx);
         self.save_preferences(false);
         
         
         if self.instrument_menu_open
-            || (self.live_input && matches!(self.player.status, Status::Playing | Status::Armed)) {
+            || (self.live_input && matches!(self.player.status(), Status::Playing | Status::Armed)) {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if matches!(self.player.status, Status::Playing | Status::Armed) {
+        } else if matches!(self.player.status(), Status::Playing | Status::Armed) {
             ctx.request_repaint_after(Duration::from_millis(32));
         } else if windows_input::has_pending_releases()
-            || (self.live_input && self.player.status == Status::Paused
+            || (self.live_input && self.player.status() == Status::Paused
                 && (self.message.contains("lost focus") || self.message.contains("not the foreground"))) {
             
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -817,7 +900,7 @@ impl Drop for MusicApp {
     fn drop(&mut self) {
         self.save_preferences(true);
         
-        if self.live_input { windows_input::release_every_key(); }
+        self.player.stop();
     }
 }
 

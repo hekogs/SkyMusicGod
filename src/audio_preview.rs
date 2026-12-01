@@ -1,4 +1,4 @@
-use crate::song::Song;
+use crate::{song::Song, player::ClockAnchor};
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use std::{
     fs::File,
@@ -166,16 +166,14 @@ impl ScheduledPlayback {
     }
 
     fn position_at(&self, now: Instant) -> f64 {
-        self.position_ms
-            + now.saturating_duration_since(self.started_at).as_secs_f64()
-                * 1000.0 * self.speed as f64
+        ClockAnchor { position_ms: self.position_ms, at: self.started_at, speed: self.speed }.position_at(now)
     }
 
-    fn resync(&mut self, position_ms: u64, speed: f32, now: Instant) {
-        self.position_ms = position_ms as f64;
-        self.started_at = now;
-        self.speed = speed.clamp(0.5, 2.0);
-        self.next_note = self.song.notes.partition_point(|note| note.time_ms < position_ms);
+    fn resync(&mut self, anchor: ClockAnchor) {
+        self.position_ms = anchor.position_ms;
+        self.started_at = anchor.at;
+        self.speed = anchor.speed;
+        // Preserve the emitted-note cursor across tempo changes.
     }
 
     fn wait_until_next(&self, now: Instant) -> Duration {
@@ -193,7 +191,7 @@ enum AudioCommand {
     Select(Instrument),
     Play(ScheduledPlayback),
     Stop,
-    Resync { position_ms: u64, speed: f32, now: Instant },
+    Resync { anchor: ClockAnchor },
     Shutdown,
 }
 
@@ -245,9 +243,9 @@ impl AudioWorker {
                 self.playback = None;
                 self.stop_voices();
             }
-            AudioCommand::Resync { position_ms, speed, now } => {
+            AudioCommand::Resync { anchor } => {
                 if let Some(state) = self.playback.as_mut() {
-                    state.resync(position_ms, speed, now);
+                    state.resync(anchor);
                 }
             }
             AudioCommand::Shutdown => return false,
@@ -444,26 +442,20 @@ impl AudioPreview {
         let _ = self.commands.send(AudioCommand::Stop);
     }
 
-    pub fn play(&mut self, song: &Song, position_ms: u64, speed: f32) {
+    pub fn play_at(&mut self, song: &Song, anchor: ClockAnchor) {
         self.playback_active = true;
-        self.last_speed = speed;
-        let state = ScheduledPlayback::new(
-            Arc::new(song.clone()),
-            position_ms,
-            speed,
-            Instant::now(),
+        self.last_speed = anchor.speed;
+        let mut state = ScheduledPlayback::new(
+            Arc::new(song.clone()), anchor.position_ms as u64, anchor.speed, anchor.at,
         );
+        state.position_ms = anchor.position_ms;
         let _ = self.commands.send(AudioCommand::Play(state));
     }
 
-    pub fn update_speed(&mut self, position_ms: u64, speed: f32) {
-        if self.playback_active && (speed - self.last_speed).abs() > 0.001 {
-            self.last_speed = speed;
-            let _ = self.commands.send(AudioCommand::Resync {
-                position_ms,
-                speed,
-                now: Instant::now(),
-            });
+    pub fn update_anchor(&mut self, anchor: ClockAnchor) {
+        if self.playback_active && (anchor.speed - self.last_speed).abs() > 0.001 {
+            self.last_speed = anchor.speed;
+            let _ = self.commands.send(AudioCommand::Resync { anchor });
         }
     }
 
@@ -561,8 +553,8 @@ mod tests {
         assert_eq!(playing.wait_until_next(initial), Duration::ZERO);
         playing.next_note = 1;
         assert!(playing.wait_until_next(initial + Duration::from_millis(250)) <= Duration::from_millis(40));
-        playing.resync(450, 2.0, initial + Duration::from_millis(300));
-        assert_eq!(playing.next_note, 2);
+        playing.resync(ClockAnchor { position_ms: 450.0, speed: 2.0, at: initial + Duration::from_millis(300) });
+        assert_eq!(playing.next_note, 1);
         assert!((playing.position_at(initial + Duration::from_millis(350)) - 550.0).abs() < 0.01);
     }
 

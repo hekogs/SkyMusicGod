@@ -89,6 +89,18 @@ impl Language {
             "preview_ready" => ["Активирован режим предпросмотра песни.", "Ready · audio preview", "準備完了・音声プレビュー", "就绪 · 音频预览", "就緒 · 音訊預覽", "Sedia · pratonton audio", "Pronto · prévia de áudio", "Siap · pratinjau audio", "준비됨 · 오디오 미리보기", "Handa · audio preview"][self.index()],
             "file_filter" => ["Музыкальные листы Sky", "Sky music sheets", "Sky楽譜", "Sky 乐谱", "Sky 樂譜", "Lembaran muzik Sky", "Partituras do Sky", "Lembar musik Sky", "Sky 악보", "Mga nota sa Sky"][self.index()],
             "label_saved" => ["Название сохранено в настройках; исходный файл не изменён.", "Title saved; original file unchanged.", "名前を保存しました。元ファイルは変更されません。", "名称已保存，原始文件未更改。", "名稱已儲存，原始檔案未變更。", "Nama disimpan; fail asal tidak berubah.", "Nome salvo; arquivo original inalterado.", "Nama disimpan; file asli tidak berubah.", "이름이 저장되었습니다. 원본 파일은 변경되지 않았습니다.", "Na-save ang pangalan; hindi binago ang file."][self.index()],
+            "playlists" => ["Плейлисты","Playlists","プレイリスト","播放列表","播放清單","Senarai main","Playlists","Daftar putar","재생목록","Mga playlist"][self.index()],
+            "new_playlist" => ["Название плейлиста","Playlist name","プレイリスト名","列表名称","清單名稱","Nama senarai","Nome da playlist","Nama daftar putar","재생목록 이름","Pangalan ng playlist"][self.index()],
+            "create_playlist" => ["Создать","Create","作成","创建","建立","Cipta","Criar","Buat","만들기","Gumawa"][self.index()],
+            "delete_playlist" => ["Удалить плейлист","Delete playlist","プレイリストを削除","删除列表","刪除清單","Padam senarai","Excluir playlist","Hapus daftar putar","재생목록 삭제","Burahin ang playlist"][self.index()],
+            "add_track" => ["Добавить песню","Add song","曲を追加","添加歌曲","新增歌曲","Tambah lagu","Adicionar música","Tambah lagu","곡 추가","Magdagdag ng kanta"][self.index()],
+            "remove_track" => ["Убрать песню","Remove song","曲を除外","移除歌曲","移除歌曲","Alih keluar lagu","Remover música","Hapus lagu","곡 제거","Alisin ang kanta"][self.index()],
+            "shuffle" => ["Случайный порядок","Shuffle","シャッフル","随机播放","隨機播放","Rawak","Aleatório","Acak","셔플","Shuffle"][self.index()],
+            "repeat_off" => ["Повтор выключен","Repeat off","リピートなし","关闭循环","關閉循環","Ulang mati","Sem repetição","Ulang mati","반복 끔","Walang ulit"][self.index()],
+            "repeat_all" => ["Повтор плейлиста","Repeat playlist","全曲リピート","列表循环","清單循環","Ulang senarai","Repetir playlist","Ulang daftar","목록 반복","Ulitin ang playlist"][self.index()],
+            "repeat_one" => ["Повтор одной песни","Repeat one","1曲リピート","单曲循环","單曲循環","Ulang satu","Repetir uma","Ulang satu","한 곡 반복","Ulitin ang kanta"][self.index()],
+            "imported" => ["Импортировано","Imported","インポート済み","已导入","已匯入","Diimport","Importadas","Diimpor","가져옴","Na-import"][self.index()],
+            "skipped" => ["Пропущено","Skipped","スキップ","已跳过","已略過","Dilangkau","Ignoradas","Dilewati","건너뜀","Nilaktawan"][self.index()],
             _ => key,
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "sky-music-god"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 description = "A native Rust music-sheet player and compact overlay for Windows"
 publish = false

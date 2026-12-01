@@ -266,26 +266,38 @@ impl MusicApp {
 
         let filter_top = search.bottom() + spacing::GAP_SM;
         let filter_height = spacing::ROW_HEIGHT;
-        let filter_width = (right - left) / 2.0;
-        for (part, enabled) in [(0, !self.favorites_only), (1, self.favorites_only)] {
-            let button = Rect::from_min_size(pos2(left + part as f32 * filter_width, filter_top),
-                vec2(filter_width, filter_height));
-            let hit = ui.interact(button, ui.scope_id().with(("main_favorites_filter", part)), Sense::click());
-            let bg = if enabled { PALE_BLUE } else { SEARCH_BG };
-            ui.painter().rect_filled(button.shrink2(vec2(2.0, 0.0)), spacing::GAP_SM,
-                crate::theme::shade(ui.ctx(), bg));
-            let caption = if part == 0 {
-                self.language.tr("favorites_all").to_string()
-            } else {
-                format!("♥ {}", self.language.tr("favorites_only"))
-            };
-            write_text(ui, button.center(), &caption, 11.0,
-                crate::theme::shade(ui.ctx(), if enabled { BLUE } else { SUBTEXT }), Align2::CENTER_CENTER);
-            if hit.clicked() {
-                self.favorites_only = part == 1;
-                self.library_scroll = 0.0;
-            }
+        let filter_rect = Rect::from_min_size(pos2(left, filter_top), vec2(right-left-40.0, filter_height));
+        let lang = self.language;
+        if let Some((name,fav)) = crate::mini_view::collection_picker(ui,filter_rect,"main_collection",lang,self.active_playlist.as_deref(),self.favorites_only,&self.playlists) {
+            self.select_collection(name,fav);
         }
+        let manage = Rect::from_min_size(pos2(right-32.0,filter_top),vec2(32.0,filter_height));
+        let resp = ui.interact(manage,ui.scope_id().with("manage_playlists"),Sense::click()).on_hover_text(lang.tr("playlists"));
+        resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,lang.tr("playlists")));
+        ui.painter().rect_filled(manage,8.0,crate::theme::shade(ui.ctx(),if resp.hovered(){PALE_BLUE}else{SEARCH_BG}));
+        write_text(ui,manage.center(),"⋯",17.0,crate::theme::shade(ui.ctx(),SUBTEXT),Align2::CENTER_CENTER);
+        let popup = egui::Popup::from_toggle_button_response(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        popup.show(|ui| {
+            ui.set_min_width(200.0);
+            ui.label(lang.tr("new_playlist"));
+            let edit = ui.text_edit_singleline(&mut self.playlist_edit);
+            let valid = crate::settings::valid_title(&self.playlist_edit)
+                .is_some_and(|name| !self.playlists.contains_key(&name)) && self.playlists.len() < 100;
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(valid,egui::Button::new(lang.tr("create_playlist"))).clicked() || (valid && enter) {
+                self.create_playlist();
+                ui.close();
+            }
+            if let Some(name) = self.active_playlist.clone() {
+                ui.separator();
+                if let Some(key) = self.selected.and_then(|i| self.song_key(i)) {
+                    let present = self.playlists.get(&name).is_some_and(|l|l.contains(&key));
+                    if ui.button(lang.tr(if present {"remove_track"} else {"add_track"})).clicked() { self.toggle_playlist_track(&name,&key); ui.close(); }
+                }
+                if ui.button(lang.tr("delete_playlist")).clicked() { self.delete_playlist(&name); ui.close(); }
+            }
+        });
         let row_top = filter_top + filter_height + spacing::GAP_SM;
         let row_bottom = rect.bottom() - spacing::ROW_STEP;
         let list_rect = Rect::from_min_max(pos2(left, row_top), pos2(right, row_bottom));
@@ -303,7 +315,7 @@ impl MusicApp {
             }
         }
         self.library_scroll = self.library_scroll.clamp(0.0, max_scroll);
-        if !focused_search && self.delete_candidate.is_none() && self.rename_candidate.is_none() && !matched.is_empty() {
+        if !focused_search && !ui.ctx().egui_wants_keyboard_input() && self.delete_candidate.is_none() && self.rename_candidate.is_none() && !matched.is_empty() {
             let navigation = ui.ctx().input(|i| {
                 if i.key_pressed(egui::Key::ArrowDown) { 1 }
                 else if i.key_pressed(egui::Key::ArrowUp) { -1 }
@@ -338,6 +350,14 @@ impl MusicApp {
                     self.begin_rename(index);
                     ui.close();
                 }
+                for name in self.playlists.keys().cloned().collect::<Vec<_>>() {
+                    if let Some(key) = self.song_key(index) {
+                        let present = self.playlists.get(&name).is_some_and(|l| l.contains(&key));
+                        if ui.button(format!("{}: {}", self.language.tr(if present {"remove_track"} else {"add_track"}), name)).clicked() {
+                            self.toggle_playlist_track(&name,&key); ui.close();
+                        }
+                    }
+                }
                 if ui.button(self.language.tr("delete")).clicked() {
                     self.delete_candidate = Some(index);
                     ui.close();
@@ -349,7 +369,7 @@ impl MusicApp {
                 ui.painter().rect_filled(row, 9, crate::theme::shade(ui.ctx(), SEARCH_BG));
             }
             let icon = Rect::from_center_size(pos2(row.left() + 16.0, row.center().y), vec2(18.0, 18.0));
-            let glyph = if selected && self.player.status == Status::Playing {
+            let glyph = if selected && self.player.status() == Status::Playing {
                 Glyph::WaveAnimated
             } else if selected {
                 Glyph::Wave
@@ -826,7 +846,7 @@ impl MusicApp {
             .on_hover_text(self.language.tr("prev_song")).clicked() {
             self.previous();
         }
-        let active = matches!(self.player.status, Status::Playing | Status::Armed);
+        let active = matches!(self.player.status(), Status::Playing | Status::Armed);
         if ready && glyph_button(ui, Rect::from_center_size(pos2(center, controls_y), vec2(44.0, 44.0)), "player_play_pause", if active { Glyph::Pause } else { Glyph::Play }, Color32::WHITE, Some(crate::theme::shade(ui.ctx(), BLUE)))
             .on_hover_text(self.language.tr(if active { "pause" } else { "play" })).clicked() {
             self.play_pause();
@@ -836,6 +856,10 @@ impl MusicApp {
             self.advance();
         }
 
+        let shuffle = Rect::from_center_size(pos2(center - 96.0, controls_y), vec2(32.0,32.0));
+        let repeat = Rect::from_center_size(pos2(center + 96.0, controls_y), vec2(32.0,32.0));
+        if crate::mini_view::mode_button(ui,shuffle,"main_shuffle",true,self.shuffle,false,self.language.tr("shuffle")).clicked() { self.toggle_shuffle(); }
+        if crate::mini_view::mode_button(ui,repeat,"main_repeat",false,self.repeat != crate::queue::Repeat::Off,self.repeat == crate::queue::Repeat::One,self.language.tr(self.repeat.label())).clicked() { self.cycle_repeat(); }
         let separator = top + 220.0;
         ui.painter().line_segment([pos2(x, separator), pos2(x + width, separator)], Stroke::new(1.0, crate::theme::shade(ui.ctx(), LINE)));
 
@@ -845,26 +869,26 @@ impl MusicApp {
         let old_live = self.live_input;
         if toggle_row(ui, live_row, "toggle_live", self.language.tr("send_keys"), &mut self.live_input) && old_live != self.live_input {
             self.stop();
-            if !self.live_input { super::windows_input::release_every_key(); }
+            self.player.set_live(self.live_input);
         }
 
         write_text(ui, pos2(x, separator + 108.0), self.language.tr("speed"), 11.1, crate::theme::shade(ui.ctx(), TEXT), Align2::LEFT_CENTER);
         let reset = Rect::from_min_max(pos2(x + width - 64.0, separator + 96.0), pos2(x + width, separator + 120.0));
         if ui.interact(reset, ui.scope_id().with("speed_reset"), Sense::click())
             .on_hover_text(self.language.tr("speed_reset")).clicked() {
-            self.player.speed = 1.0;
+            self.set_speed(1.0);
         }
-        write_text(ui, pos2(x + width, separator + 108.0), format!("{:.2}×", self.player.speed), 10.8, crate::theme::shade(ui.ctx(), BLUE), Align2::RIGHT_CENTER);
+        write_text(ui, pos2(x + width, separator + 108.0), format!("{:.2}×", self.player.speed()), 10.8, crate::theme::shade(ui.ctx(), BLUE), Align2::RIGHT_CENTER);
         let slider = Rect::from_min_size(pos2(x, separator + 124.0), vec2(width, spacing::SPEED_HEIGHT));
         ui.painter().rect_filled(slider, 13, crate::theme::rgb(ui.ctx(), 243, 244, 246));
         let response = ui.interact(slider, ui.scope_id().with("speed_slider"), Sense::click_and_drag());
         if response.clicked() || response.dragged() {
             if let Some(pointer) = response.interact_pointer_pos() {
                 let normalized = ((pointer.x - slider.left() - 10.0) / (slider.width() - 20.0)).clamp(0.0, 1.0);
-                self.player.speed = ((0.5 + 1.5 * normalized) * 20.0).round() / 20.0;
+                self.set_speed(((0.5 + 1.5 * normalized) * 20.0).round() / 20.0);
             }
         }
-        let adjusted_t = ((self.player.speed - 0.5) / 1.5).clamp(0.0, 1.0);
+        let adjusted_t = ((self.player.speed() - 0.5) / 1.5).clamp(0.0, 1.0);
         let adjusted_x = slider.left() + 10.0 + (slider.width() - 20.0) * adjusted_t;
         
         
@@ -959,9 +983,9 @@ impl MusicApp {
             if hit.clicked() {
                 self.instrument = instrument;
                 self.audio_preview.select(instrument);
-                if !self.live_input && self.player.status == Status::Playing {
+                if !self.live_input && self.player.status() == Status::Playing {
                     if let Some(song) = self.song.as_ref() {
-                        self.audio_preview.play(song, self.player.position_ms(song), self.player.speed);
+                        self.audio_preview.play_at(song, self.player.anchor());
                     }
                 }
                 self.audio_error = None;
@@ -974,11 +998,5 @@ impl MusicApp {
         if outside && !clicked.clicked() { self.instrument_menu_open = false; }
     }
 
-    pub(super) fn previous(&mut self) {
-        if self.files.is_empty() { return; }
-        let index = self.selected
-            .map(|i| if i == 0 { self.files.len() - 1 } else { i - 1 })
-            .unwrap_or(0);
-        self.load(index);
-    }
+    pub(super) fn previous(&mut self) { self.manual_navigate(true); }
 }

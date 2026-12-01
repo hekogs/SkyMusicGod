@@ -28,20 +28,22 @@ pub(super) struct LibraryState {
     pub upward: bool,
     pub mini_origin: Option<egui::Pos2>,
     pub scroll: usize,
-    pub favorites_only: bool,
     cached_library: Option<Arc<Vec<SongEntry>>>,
     cached_favorites: Option<Arc<std::collections::BTreeSet<String>>>,
     cached_only: bool,
+    cached_playlists: Option<Arc<crate::queue::Playlists>>,
+    cached_active: Option<String>,
     cached_matches: Vec<usize>,
     cache_valid: bool,
+    playlist_edit: String,
 }
 
 impl Default for LibraryState {
     fn default() -> Self {
         Self { progress: 0.0, from: 0.0, target: 0.0,
-            started: None, upward: false, mini_origin: None, scroll: 0, favorites_only: false,
-            cached_library: None, cached_favorites: None, cached_only: false,
-            cached_matches: Vec::new(), cache_valid: false }
+            started: None, upward: false, mini_origin: None, scroll: 0,
+            cached_library: None, cached_favorites: None, cached_only: false, cached_playlists: None, cached_active: None,
+            cached_matches: Vec::new(), cache_valid: false, playlist_edit: String::new() }
     }
 }
 
@@ -94,15 +96,17 @@ impl LibraryState {
             .is_some_and(|current| Arc::ptr_eq(current, &info.library));
         let favorites_valid = self.cached_favorites.as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, &info.favorites));
-        if self.cache_valid && library_valid && favorites_valid
-            && self.cached_only == self.favorites_only { return; }
-        self.cached_matches.clear();
-        self.cached_matches.extend(info.library.iter().enumerate()
-            .filter(|(_, song)| !self.favorites_only || info.favorites.contains(&song.key))
-            .map(|(index, _)| index));
+        let playlists_valid = self.cached_playlists.as_ref().is_some_and(|p| Arc::ptr_eq(p,&info.playlists));
+        if self.cache_valid && library_valid && favorites_valid && playlists_valid
+            && self.cached_only == info.favorites_only && self.cached_active == info.active_playlist { return; }
+        let keys: Vec<_> = info.library.iter().map(|song|song.key.clone()).collect();
+        self.cached_matches = crate::queue::ordered_indices(&keys,info.active_playlist.as_ref().and_then(|n|info.playlists.get(n)),info.favorites_only.then_some(info.favorites.as_ref()));
         self.cached_library = Some(Arc::clone(&info.library));
         self.cached_favorites = Some(Arc::clone(&info.favorites));
-        self.cached_only = self.favorites_only;
+        self.cached_playlists = Some(info.playlists.clone());
+        if self.cached_only != info.favorites_only || self.cached_active != info.active_playlist { self.scroll = 0; }
+        self.cached_active = info.active_playlist.clone();
+        self.cached_only = info.favorites_only;
         self.cache_valid = true;
     }
 
@@ -126,6 +130,7 @@ pub(super) fn toggle_button(ui: &mut Ui, card: Rect, state: &mut LibraryState, s
     let center = pos2(card.left() + 28.0, card.top() + 128.0);
     let button = Rect::from_center_size(center, vec2(spacing::SMALL_BUTTON, spacing::SMALL_BUTTON));
     let response = ui.interact(button, ui.scope_id().with("mini_library_toggle"), Sense::click());
+    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,"Library"));
     let active = state.target > 0.0;
     let fill = if active || response.hovered() { PALE_BLUE } else { SOFT };
     ui.painter().rect_filled(button, spacing::GAP_SM, crate::theme::shade(ui.ctx(), fill));
@@ -179,26 +184,45 @@ pub(super) fn render(
         label(ui, pos2(panel.right() - spacing::INSET, panel.top() + 24.0), &count,
             11.0, crate::theme::shade(ui.ctx(), MUTED), Align2::RIGHT_CENTER);
 
-        for (part, active) in [(0, !state.favorites_only), (1, state.favorites_only)] {
-            let width = (panel.width() - 2.0 * spacing::GAP_MD) / 2.0;
-            let rect = Rect::from_min_size(
-                panel.min + vec2(spacing::GAP_MD + part as f32 * width, 44.0),
-                vec2(width, 28.0));
-            let resp = ui.interact(rect, ui.scope_id().with(("mini_favorites_filter", part)),
-                if enabled { Sense::click() } else { Sense::hover() });
-            ui.painter().rect_filled(rect.shrink2(vec2(2.0, 0.0)), 8.0,
-                crate::theme::shade(ui.ctx(), if active { PALE_BLUE } else { SOFT }));
-            let caption = if part == 0 {
-                info.language.tr("favorites_all").to_string()
-            } else {
-                format!("♥ {}", info.language.tr("favorites_only"))
-            };
-            label(ui, rect.center(), &caption, 11.0,
-                crate::theme::shade(ui.ctx(), if active { BLUE } else { MUTED }), Align2::CENTER_CENTER);
-            if enabled && resp.clicked() {
-                state.favorites_only = part == 1;
-                state.scroll = 0;
+        let rect = Rect::from_min_size(panel.min + vec2(spacing::GAP_MD, 44.0),vec2(panel.width()-2.0*spacing::GAP_MD-36.0,28.0));
+        ui.scope(|ui| {
+            if !enabled { ui.disable(); }
+            if let Some((name,fav)) = crate::mini_view::collection_picker(ui,rect,"mini_collection",info.language,info.active_playlist.as_deref(),info.favorites_only,&info.playlists) {
+                actions.lock().unwrap_or_else(|p|p.into_inner()).push(Action::SelectCollection(name,fav));
+                state.scroll=0;
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
             }
+        });
+        let manage = Rect::from_min_size(pos2(rect.right()+8.0,rect.top()),vec2(28.0,28.0));
+        let resp = ui.interact(manage,ui.scope_id().with("mini_manage_playlists"),if enabled {Sense::click()} else {Sense::hover()}).on_hover_text(info.language.tr("playlists"));
+        resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,info.language.tr("playlists")));
+        ui.painter().rect_filled(manage,8.0,crate::theme::shade(ui.ctx(),if resp.hovered(){PALE_BLUE}else{SOFT}));
+        label(ui,manage.center(),"⋯",17.0,crate::theme::shade(ui.ctx(),MUTED),Align2::CENTER_CENTER);
+        if enabled {
+            egui::Popup::from_toggle_button_response(&resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(200.0);
+                let lang = info.language;
+                ui.label(lang.tr("new_playlist"));
+                let edit = ui.text_edit_singleline(&mut state.playlist_edit);
+                let valid = crate::settings::valid_title(&state.playlist_edit).is_some_and(|n|!info.playlists.contains_key(&n)) && info.playlists.len()<100;
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let mut action = None;
+                if ui.add_enabled(valid,egui::Button::new(lang.tr("create_playlist"))).clicked() || (valid && enter) {
+                    action = Some(Action::CreatePlaylist(std::mem::take(&mut state.playlist_edit)));
+                }
+                if let Some(name)=info.active_playlist.as_ref() {
+                    if let Some(key)=info.selected_file.as_ref() {
+                        let present=info.playlists.get(name).is_some_and(|l|l.contains(key));
+                        if ui.button(lang.tr(if present {"remove_track"} else {"add_track"})).clicked() { action=Some(Action::TogglePlaylistTrack(name.clone(),key.clone())); }
+                    }
+                    if ui.button(lang.tr("delete_playlist")).clicked() { action=Some(Action::DeletePlaylist(name.clone())); }
+                }
+                if let Some(action)=action {
+                    actions.lock().unwrap_or_else(|p|p.into_inner()).push(action);
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);ui.close();
+                }
+            });
         }
         state.ensure_matches(info);
         let matches = std::mem::take(&mut state.cached_matches);
@@ -211,7 +235,7 @@ pub(super) fn render(
             }
         }
         if matches.is_empty() {
-            label(ui, panel.center(), if state.favorites_only { info.language.tr("favorites_empty") }
+            label(ui, panel.center(), if info.favorites_only { info.language.tr("favorites_empty") }
                 else { info.language.tr("choose_from_library") }, 11.5,
                 crate::theme::shade(ui.ctx(), MUTED), Align2::CENTER_CENTER);
         }
@@ -226,6 +250,14 @@ pub(super) fn render(
             } else {
                 ui.interact(song_area, ui.scope_id().with(("mini_song", &entry.key)), Sense::hover())
             };
+            if enabled { response.context_menu(|ui| {
+                for (name, list) in info.playlists.iter() {
+                    if ui.button(format!("{}: {}",info.language.tr(if list.contains(&entry.key) {"remove_track"} else {"add_track"}),name)).clicked() {
+                        actions.lock().unwrap_or_else(|p|p.into_inner()).push(Action::TogglePlaylistTrack(name.clone(),entry.key.clone()));
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT); ui.close();
+                    }
+                }
+            }); }
             let selected = info.selected_file.as_deref() == Some(entry.key.as_str());
             if selected || response.hovered() {
                 ui.painter().rect_filled(row.shrink2(vec2(0.0, 1.0)), spacing::GAP_SM,
@@ -303,7 +335,7 @@ mod tests {
         let mut state = LibraryState::default();
         state.ensure_matches(&info);
         assert_eq!(state.cached_matches.len(), 3);
-        state.favorites_only = true;
+        info.favorites_only = true;
         state.ensure_matches(&info);
         let filtered: Vec<&str> = state.cached_matches.iter()
             .map(|index| info.library[*index].key.as_str()).collect();
